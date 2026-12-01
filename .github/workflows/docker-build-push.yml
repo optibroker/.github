@@ -71,17 +71,52 @@ jobs:
         IMAGE="ghcr.io/${{ github.repository }}"
         TAG="${{ github.ref_name }}"
 
-        FILE=$(grep -rl "repository: ${IMAGE}" .)
-        if [ -z "$FILE" ]; then
+        # >>> semver_gt
+        # True when $1 is a newer version than $2. A missing or non-semver current
+        # value is always replaced; a non-semver new tag never replaces a semver one.
+        # Same core: a release beats its prereleases (v1.2.0 > v1.2.0-rc.1).
+        semver_gt() {
+          local re='^v?([0-9]+\.[0-9]+\.[0-9]+)(-([0-9A-Za-z.-]+))?(\+[0-9A-Za-z.-]+)?$'
+          local new="$1" cur="$2" nc np cc cp
+          [[ $cur =~ $re ]] || return 0
+          cc=${BASH_REMATCH[1]}; cp=${BASH_REMATCH[3]}
+          [[ $new =~ $re ]] || return 1
+          nc=${BASH_REMATCH[1]}; np=${BASH_REMATCH[3]}
+          if [ "$nc" != "$cc" ]; then
+            [ "$(printf '%s\n%s\n' "$nc" "$cc" | sort -V | tail -n1)" = "$nc" ]
+            return
+          fi
+          [ "$np" = "$cp" ] && return 1
+          [ -z "$np" ] && return 0
+          [ -z "$cp" ] && return 1
+          [ "$(printf '%s\n%s\n' "$np" "$cp" | sort -V | tail -n1)" = "$np" ]
+        }
+        # <<< semver_gt
+
+        FILES=$(grep -rl "repository: ${IMAGE}" .)
+        if [ -z "$FILES" ]; then
           echo "No values.yaml found for ${IMAGE} — skipping"
           exit 0
         fi
 
-        sed -i "s|  tag:.*|  tag: ${TAG}|" "$FILE"
+        # Only move a chart forward: an older tag built later (a re-run, a hotfix
+        # on an old line) must not downgrade develop, and from there main.
+        BUMPED=""
+        for FILE in $FILES; do
+          CURRENT=$(sed -n 's/^.*  tag:[[:space:]]*//p' "$FILE" | head -n1 \
+            | sed 's/[[:space:]]#.*$//' | tr -d "\"' \r")
+          if semver_gt "$TAG" "$CURRENT"; then
+            sed -i "s|  tag:.*|  tag: ${TAG}|" "$FILE"
+            BUMPED="$BUMPED $FILE"
+          else
+            echo "${FILE}: current tag '${CURRENT}' is not older than ${TAG} — not bumping"
+          fi
+        done
+        [ -z "$BUMPED" ] && echo "Nothing to bump" && exit 0
 
         git config user.name "github-actions[bot]"
         git config user.email "github-actions[bot]@users.noreply.github.com"
-        git add "$FILE"
+        git add $BUMPED
         git diff --staged --quiet && echo "No changes" && exit 0
         git commit -m "chore(deploy): bump ${{ github.event.repository.name }} to ${TAG}"
         git push origin "HEAD:${{ inputs.fleet_branch }}"
